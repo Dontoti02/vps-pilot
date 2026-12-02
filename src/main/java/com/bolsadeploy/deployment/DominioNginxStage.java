@@ -31,9 +31,43 @@ public class DominioNginxStage implements DeploymentStage {
 
     @Override
     public boolean yaCumplida(DeploymentContext ctx) {
-        // Siempre se reescribe: es barato y mantiene el vhost sincronizado con
-        // el dominio/socket actuales (una corrección del dominio se aplica ya).
-        return false;
+        try {
+            String slug = ctx.institucion.getSlug();
+            String principal = ctx.institucion.dominioPrincipal();
+            String rutaPublic = ctx.rutaReleaseActual() + "/public";
+            String rutaDisponible = "/etc/nginx/sites-available/bolsa-" + slug + ".conf";
+            String rutaActivada = "/etc/nginx/sites-enabled/bolsa-" + slug + ".conf";
+
+            // Asegurar siempre valores DNS para que SslStage los tenga aunque esta etapa se omita
+            String dominio = ctx.institucion.getDominio();
+            if (dominio != null && !dominio.isBlank() && !ctx.valores.containsKey("dnsApunta")) {
+                CommandResult dns = ctx.ejecutar(
+                        "getent ahosts " + dominio + " | awk '{print $1}' | sort -u | tr '\\n' ' '", 30);
+                String ips = dns.salida().trim();
+                ctx.valores.put("dnsApunta", String.valueOf(!ips.isBlank()));
+                ctx.valores.put("dnsIps", ips);
+            }
+
+            // Si el vhost propio ya existe, apunta a current/public, usa el socket correcto,
+            // no tiene try_files legado roto y Nginx pasa nginx -t → conservarlo (preserva SSL de Certbot)
+            CommandResult ok = ctx.ejecutar(
+                    "test -f \"" + rutaDisponible + "\" && test -L \"" + rutaActivada + "\""
+                            + " && grep -qF \"" + principal + "\" \"" + rutaDisponible + "\""
+                            + " && grep -qF \"root " + rutaPublic + ";\" \"" + rutaDisponible + "\""
+                            + " && grep -qF \"" + ctx.socketFpm() + "\" \"" + rutaDisponible + "\""
+                            + " && ! grep -qF '/index.php?$query_string /index.html;' \"" + rutaDisponible + "\""
+                            + " && ! grep -qF '@app_fallback' \"" + rutaDisponible + "\""
+                            + " && " + ctx.sudo("nginx -t >/dev/null 2>&1")
+                            + " && [ \"$(systemctl is-active nginx 2>/dev/null)\" = \"active\" ]"
+                            + " && echo SI", 40);
+            if ("SI".equals(ok.primeraLinea().trim())) {
+                ctx.valores.put("nginxConf", rutaDisponible);
+                return true;
+            }
+            return false;
+        } catch (StageException e) {
+            return false;
+        }
     }
 
     @Override

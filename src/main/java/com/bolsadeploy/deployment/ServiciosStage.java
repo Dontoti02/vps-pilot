@@ -38,16 +38,28 @@ public class ServiciosStage implements DeploymentStage {
     public boolean yaCumplida(DeploymentContext ctx) {
         try {
             String slug = ctx.institucion.getSlug();
-            CommandResult servicios = ctx.ejecutar(
-                    "systemctl is-active nginx 2>/dev/null; "
-                            + "systemctl is-active " + ctx.servicioMysql() + " 2>/dev/null", 60);
-            boolean activos = servicios.salida().contains("active");
-            CommandResult conf = ctx.ejecutar(
-                    "test -f /etc/supervisor/conf.d/bolsa-" + slug + "-worker.conf && echo SI", 30);
+            String current = ctx.rutaReleaseActual();
+            CommandResult ngx = ctx.ejecutar("systemctl is-active nginx 2>/dev/null || true", 20);
+            boolean nginxActivo = "active".equals(ngx.primeraLinea().trim());
+            boolean mysqlActivo = !ctx.configurarBaseDatos
+                    || "NINGUNA".equalsIgnoreCase(ctx.institucion.getTipoBaseDatos())
+                    || "SQLITE".equalsIgnoreCase(ctx.institucion.getTipoBaseDatos())
+                    || "active".equals(ctx.ejecutar("systemctl is-active " + ctx.servicioMysql() + " 2>/dev/null || true", 20).primeraLinea().trim());
+            if (!nginxActivo || !mysqlActivo) {
+                return false;
+            }
+
+            CommandResult tieneArtisan = ctx.ejecutar("test -f " + current + "/artisan && echo SI", 15);
+            if (!"SI".equals(tieneArtisan.primeraLinea().trim())) {
+                return true;
+            }
+            CommandResult sup = ctx.ejecutar(
+                    ctx.sudo("supervisorctl status bolsa-" + slug + "-worker 2>/dev/null || true"), 30);
+            boolean workerRunning = sup.salida().contains("RUNNING");
             CommandResult cron = ctx.ejecutar(
-                    ctx.sudo("crontab -u www-data -l 2>/dev/null | grep -cF 'bolsa-" + slug + "'"), 60);
+                    ctx.sudo("crontab -u www-data -l 2>/dev/null") + " | grep -cF 'bolsa-" + slug + "' || true", 30);
             boolean hayCron = aEntero(cron.primeraLinea()) > 0;
-            return activos && "SI".equals(conf.primeraLinea().trim()) && hayCron;
+            return workerRunning && hayCron;
         } catch (StageException e) {
             return false;
         }
@@ -75,77 +87,81 @@ public class ServiciosStage implements DeploymentStage {
         ctx.exigirExito(ctx.sudo("systemctl enable --now supervisor"), 120, "Activación de supervisor");
         ctx.ok("Servicios habilitados: nginx, " + ctx.servicioMysql() + ", " + fpm + ", supervisor");
 
-        // -------------------------------------- Supervisor: worker de colas
-        String nombrePrograma = "bolsa-" + slug + "-worker";
-        String confRemota = "/etc/supervisor/conf.d/" + nombrePrograma + ".conf";
-        String contenidoSupervisor = supervisorConf(nombrePrograma, current, shared);
+        // -------------------------------------- Supervisor y Cron (solo si es proyecto Laravel)
+        CommandResult tieneArtisan = ctx.ejecutar("test -f " + current + "/artisan && echo SI", 15);
+        if ("SI".equals(tieneArtisan.primeraLinea().trim())) {
+            String nombrePrograma = "bolsa-" + slug + "-worker";
+            String confRemota = "/etc/supervisor/conf.d/" + nombrePrograma + ".conf";
+            String contenidoSupervisor = supervisorConf(nombrePrograma, current, shared);
 
-        CommandResult confActual = ctx.ejecutar(
-                "cat " + confRemota + " 2>/dev/null || true", 30);
-        boolean mismoContenido = confActual.salida().contains(
-                "queue:work") && confActual.salida().contains(current);
+            CommandResult confActual = ctx.ejecutar(
+                    "cat " + confRemota + " 2>/dev/null || true", 30);
+            boolean mismoContenido = confActual.salida().contains(
+                    "queue:work") && confActual.salida().contains(current);
 
-        if (!mismoContenido) {
-            Path local = null;
-            String tmp = "/tmp/bolsa-supervisor-" + slug + ".conf";
-            try {
-                local = Files.createTempFile("bolsa-sup-", ".conf");
-                Files.writeString(local, contenidoSupervisor, StandardCharsets.UTF_8);
-                ctx.ssh.subir(local, tmp);
-                ctx.exigirExito(ctx.sudo("install -m 644 " + tmp + " " + confRemota), 60,
-                        "Instalación del programa de Supervisor " + nombrePrograma);
-            } catch (IOException e) {
-                throw new StageException(StageException.Tipo.FATAL,
-                        "No se pudo generar el programa de Supervisor: " + e.getMessage(), e);
-            } catch (com.bolsadeploy.infrastructure.ssh.SshException e) {
-                throw new StageException(StageException.Tipo.TRANSITORIO,
-                        "Fallo de conexión subiendo el programa de Supervisor: " + e.getMessage(), e);
-            } finally {
-                if (local != null) {
-                    try {
-                        Files.deleteIfExists(local);
-                    } catch (IOException ignored) {
+            if (!mismoContenido) {
+                Path local = null;
+                String tmp = "/tmp/bolsa-supervisor-" + slug + ".conf";
+                try {
+                    local = Files.createTempFile("bolsa-sup-", ".conf");
+                    Files.writeString(local, contenidoSupervisor, StandardCharsets.UTF_8);
+                    ctx.ssh.subir(local, tmp);
+                    ctx.exigirExito(ctx.sudo("install -m 644 " + tmp + " " + confRemota), 60,
+                            "Instalación del programa de Supervisor " + nombrePrograma);
+                } catch (IOException e) {
+                    throw new StageException(StageException.Tipo.FATAL,
+                            "No se pudo generar el programa de Supervisor: " + e.getMessage(), e);
+                } catch (com.bolsadeploy.infrastructure.ssh.SshException e) {
+                    throw new StageException(StageException.Tipo.TRANSITORIO,
+                            "Fallo de conexión subiendo el programa de Supervisor: " + e.getMessage(), e);
+                } finally {
+                    if (local != null) {
+                        try {
+                            Files.deleteIfExists(local);
+                        } catch (IOException ignored) {
+                        }
                     }
+                    ctx.ejecutar("rm -f " + tmp, 30);
                 }
-                ctx.ejecutar("rm -f " + tmp, 30);
+                ctx.ok("Programa " + nombrePrograma + " instalado");
+            } else {
+                ctx.log("  Programa de Supervisor ya configurado; se reutiliza.");
             }
-            ctx.ok("Programa " + nombrePrograma + " instalado");
+
+            ctx.exigirExito(ctx.sudo("supervisorctl reread") + " && " + ctx.sudo("supervisorctl update"), 120,
+                    "Recarga de la configuración de Supervisor");
+            ctx.ejecutar(ctx.sudo("supervisorctl start " + nombrePrograma) + " 2>/dev/null || true", 120);
+            ctx.ejecutar(ctx.sudo("supervisorctl restart " + nombrePrograma) + " 2>/dev/null || true", 120);
+
+            CommandResult estado = ctx.ejecutar(
+                    ctx.sudo("supervisorctl status " + nombrePrograma) + " 2>/dev/null", 60);
+            String lineaEstado = estado.salida().trim();
+            if (!lineaEstado.contains("RUNNING")) {
+                CommandResult logWorker = ctx.ejecutar(
+                        "tail -n 20 " + shared + "/storage/logs/worker.log 2>/dev/null || "
+                                + "tail -n 20 " + shared + "/storage/logs/laravel.log 2>/dev/null || true", 60);
+                throw new StageException(StageException.Tipo.TRANSITORIO,
+                        "El worker de colas no quedó en RUNNING (estado: '"
+                                + (lineaEstado.isBlank() ? "sin estado" : recortar(lineaEstado)) + "'). Último registro: "
+                                + recortar(logWorker.salida()));
+            }
+            ctx.ok("Supervisor: " + recortar(lineaEstado));
+
+            // Cron de www-data
+            instalarCron(ctx, slug, current);
+
+            CommandResult cronFinal = ctx.ejecutar(
+                    ctx.sudo("crontab -u www-data -l 2>/dev/null") + " | grep -cF 'bolsa-" + slug + "' || true", 60);
+            int lineasCron = (int) aEntero(cronFinal.primeraLinea());
+            if (lineasCron < 1) {
+                throw new StageException(StageException.Tipo.FATAL,
+                        "La crontab de www-data no contiene las líneas de esta institución tras instalarla.");
+            }
+            ctx.ok("Cron (" + lineasCron + " línea(s) marcadas) verificado");
         } else {
-            ctx.log("  Programa de Supervisor ya configurado; se reutiliza.");
+            ctx.log("  [i] Proyecto sin artisan; se omiten worker Supervisor y schedule:run de Laravel.");
         }
 
-        ctx.exigirExito(ctx.sudo("supervisorctl reread && supervisorctl update"), 120,
-                "Recarga de la configuración de Supervisor");
-        // Arrancar/reiniciar de forma tolerante (si ya corre, restart es seguro)
-        ctx.ejecutar(ctx.sudo("supervisorctl start " + nombrePrograma + " 2>/dev/null || true"), 120);
-        ctx.ejecutar(ctx.sudo("supervisorctl restart " + nombrePrograma + " 2>/dev/null || true"), 120);
-
-        CommandResult estado = ctx.ejecutar(
-                ctx.sudo("supervisorctl status " + nombrePrograma + " 2>/dev/null"), 60);
-        String lineaEstado = estado.salida().trim();
-        if (!lineaEstado.contains("RUNNING")) {
-            // Ver la última salida del worker para explicar el fallo real
-            CommandResult logWorker = ctx.ejecutar(
-                    "tail -n 20 " + shared + "/storage/logs/worker.log 2>/dev/null || "
-                            + "tail -n 20 " + shared + "/storage/logs/laravel.log 2>/dev/null || true", 60);
-            throw new StageException(StageException.Tipo.TRANSITORIO,
-                    "El worker de colas no quedó en RUNNING (estado: '"
-                            + (lineaEstado.isBlank() ? "sin estado" : recortar(lineaEstado)) + "'). Último registro: "
-                            + recortar(logWorker.salida()));
-        }
-        ctx.ok("Supervisor: " + recortar(lineaEstado));
-
-        // --------------------------------------------------- Cron de www-data
-        instalarCron(ctx, slug, current);
-
-        // ------------------------------------------------------ Verificación
-        CommandResult cronFinal = ctx.ejecutar(
-                ctx.sudo("crontab -u www-data -l 2>/dev/null | grep -cF 'bolsa-" + slug + "'"), 60);
-        int lineasCron = (int) aEntero(cronFinal.primeraLinea());
-        if (lineasCron < 1) {
-            throw new StageException(StageException.Tipo.FATAL,
-                    "La crontab de www-data no contiene las líneas de esta institución tras instalarla.");
-        }
         CommandResult serviciosFinales = ctx.ejecutar(
                 "for s in nginx " + ctx.servicioMysql() + " " + fpm + " supervisor; do "
                         + "printf '%s=%s\\n' \"$s\" \"$(systemctl is-active $s 2>/dev/null)\"; done", 120);
@@ -156,7 +172,7 @@ public class ServiciosStage implements DeploymentStage {
             throw new StageException(StageException.Tipo.TRANSITORIO,
                     "El servicio '" + linea + "' no quedó activo.");
         }
-        ctx.ok("Cron (" + lineasCron + " línea(s) marcadas) y servicios activos verificados");
+        ctx.ok("Servicios del sistema verificados y activos");
     }
 
     // ------------------------------------------------------------------
@@ -177,12 +193,12 @@ public class ServiciosStage implements DeploymentStage {
             Files.writeString(local, contenido, StandardCharsets.UTF_8);
             ctx.ssh.subir(local, tmpBloque);
 
-            String fusion = "( crontab -u www-data -l 2>/dev/null || true ) "
+            String fusion = "( " + ctx.sudo("crontab -u www-data -l") + " 2>/dev/null || true ) "
                     + "| grep -vF '" + marcador + "' > " + tmpNuevo + " || true; "
                     + "cat " + tmpBloque + " >> " + tmpNuevo + "; "
-                    + "crontab -u www-data " + tmpNuevo + "; "
+                    + ctx.sudo("crontab -u www-data " + tmpNuevo) + "; "
                     + "rm -f " + tmpBloque + " " + tmpNuevo;
-            ctx.exigirExito(ctx.sudo(fusion), 120, "Instalación de la crontab de www-data");
+            ctx.exigirExito(fusion, 120, "Instalación de la crontab de www-data");
             ctx.ok("crontab de www-data actualizada (marcador #" + marcador + ")");
         } catch (IOException e) {
             throw new StageException(StageException.Tipo.FATAL,

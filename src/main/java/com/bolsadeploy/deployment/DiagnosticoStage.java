@@ -67,12 +67,12 @@ public class DiagnosticoStage implements DeploymentStage {
                     "El servidor no ejecuta Ubuntu (detectado: '" + idSo + "'). "
                             + "BolsaDeploy Manager solo gestiona VPS Ubuntu 22.04 o 24.04.");
         }
-        boolean soSoportado = "22.04".equals(versionSo) || "24.04".equals(versionSo);
+        boolean soSoportado = "22.04".equals(versionSo) || "24.04".equals(versionSo) || "26.04".equals(versionSo);
         if (soSoportado) {
             checks.add(DiagnosticCheck.ok("Sistema operativo", "Ubuntu " + versionSo + " (" + codename + ")"));
         } else {
             checks.add(DiagnosticCheck.warn("Sistema operativo",
-                    "Ubuntu " + versionSo + " no está en la lista soportada (22.04/24.04); "
+                    "Ubuntu " + versionSo + " no está en la lista soportada (22.04/24.04/26.04); "
                             + "se usará la estrategia de PHP por defecto de esta versión"));
         }
         String phpPorDefecto = "22.04".equals(versionSo) ? "8.2" : "8.3";
@@ -152,6 +152,8 @@ public class DiagnosticoStage implements DeploymentStage {
         if (dominio != null && !dominio.isBlank()) {
             CommandResult dns = ctx.ejecutar("getent ahosts " + dominio + " | awk '{print $1}' | sort -u | head -5", 30);
             String apuntan = dns.salida().replaceAll("\\s+", " ").trim();
+            ctx.valores.put("dnsApunta", String.valueOf(!apuntan.isEmpty()));
+            ctx.valores.put("dnsIps", apuntan);
             if (apuntan.isEmpty()) {
                 checks.add(DiagnosticCheck.warn("DNS de " + dominio,
                         "No resuelve todavía; el sitio quedará en HTTP y SSL se omitirá"));
@@ -212,6 +214,7 @@ public class DiagnosticoStage implements DeploymentStage {
         String php = ctx.ejecutar("php -r 'echo PHP_VERSION;' 2>/dev/null", 30).primeraLinea().trim();
         if (php.isBlank()) {
             ctx.valores.put("phpInstalado", "false");
+            ctx.valores.put("phpExtensionesFaltantes", "todas");
             checks.add(DiagnosticCheck.warn("PHP", "No instalado; se instalará php"
                     + ctx.valores.getOrDefault("phpObjetivo", "8.3")));
         } else {
@@ -222,21 +225,32 @@ public class DiagnosticoStage implements DeploymentStage {
             checks.add(CompareVersiones(mayor + "." + menor, "8.2") >= 0
                     ? DiagnosticCheck.ok("PHP", "PHP " + php)
                     : DiagnosticCheck.error("PHP", "PHP " + php + " es anterior a 8.2 (requerido por Laravel 12)"));
+
+            String extFalt = ctx.ejecutar(
+                    "php -r '$n=[\"pdo_mysql\",\"mbstring\",\"xml\",\"curl\",\"zip\",\"gd\",\"bcmath\",\"intl\",\"fileinfo\",\"tokenizer\"];"
+                            + "$f=[];foreach($n as $e){if(!extension_loaded($e)){$f[]=$e;}}echo implode(\",\",$f);' 2>/dev/null", 30)
+                    .primeraLinea().trim();
+            ctx.valores.put("phpExtensionesFaltantes", extFalt);
+            if (!extFalt.isBlank()) {
+                checks.add(DiagnosticCheck.warn("Extensiones PHP", "Faltantes (se instalarán automáticamente): " + extFalt));
+            }
         }
 
-        // Socket / servicio php-fpm
-        String sockets = ctx.ejecutar("ls /run/php/ 2>/dev/null | tr '\\n' ' '", 30).primeraLinea().trim();
+        // Socket / servicio php-fpm (buscar exclusivamente archivos .sock, nunca .pid)
+        String sockPath = ctx.ejecutar(
+                "ls -1 /run/php/php*-fpm.sock /var/run/php/php*-fpm.sock 2>/dev/null | sort -rV | head -1", 30)
+                .primeraLinea().trim();
         String versionPhp = ctx.valores.getOrDefault("phpVersion", ctx.valores.get("phpObjetivo"));
         String fpmService = ctx.ejecutar(
                 "systemctl list-unit-files --no-pager 2>/dev/null "
-                        + "| awk '$1 ~ /^php[0-9.]*-fpm\\.service$/ {print $1}' | head -1", 30)
+                        + "| awk '$1 ~ /^php[0-9.]*-fpm\\.service$/ {print $1}' | sort -rV | head -1", 30)
                 .primeraLinea().trim();
         if (fpmService.isBlank()) {
             fpmService = "php" + versionPhp + "-fpm";
         }
         ctx.valores.put("phpFpmService", fpmService);
-        if (sockets.contains(".sock")) {
-            String socket = "unix:/run/php/" + sockets.split("\\s+")[0];
+        if (!sockPath.isBlank()) {
+            String socket = "unix:" + sockPath;
             ctx.valores.put("socketFpm", socket);
             checks.add(DiagnosticCheck.ok("PHP-FPM", "servicio " + fpmService + ", socket " + socket));
         } else {
@@ -258,9 +272,11 @@ public class DiagnosticoStage implements DeploymentStage {
         }
         if (mysqlSvc.isEmpty()) {
             ctx.valores.put("mysqlService", "mysql");
+            ctx.valores.put("mysqlInstalado", "false");
             checks.add(DiagnosticCheck.warn("MySQL", "No instalado; se instalará mysql-server"));
         } else {
             ctx.valores.put("mysqlService", mysqlSvc);
+            ctx.valores.put("mysqlInstalado", "true");
             String activo = ctx.ejecutar("systemctl is-active " + mysqlSvc + " 2>/dev/null", 30).primeraLinea().trim();
             checks.add("active".equals(activo)
                     ? DiagnosticCheck.ok("MySQL", "servicio " + mysqlSvc + " activo")
@@ -293,10 +309,14 @@ public class DiagnosticoStage implements DeploymentStage {
 
         // Composer / Git / Supervisor / Certbot
         String composer = ctx.ejecutar("composer --version 2>/dev/null | head -1", 40).primeraLinea().trim();
+        int composerMayor = DependenciasStage.versionMayorComposer(composer);
         ctx.valores.put("composerInstalado", String.valueOf(!composer.isBlank()));
+        ctx.valores.put("composerVersionOk", String.valueOf(composerMayor >= 2));
         checks.add(composer.isBlank()
                 ? DiagnosticCheck.warn("Composer", "No instalado; se instalará")
-                : DiagnosticCheck.ok("Composer", composer));
+                : (composerMayor >= 2
+                ? DiagnosticCheck.ok("Composer", composer)
+                : DiagnosticCheck.warn("Composer", composer + " (se actualizará a Composer 2)")));
 
         String git = ctx.ejecutar("git --version 2>/dev/null", 30).primeraLinea().trim();
         ctx.valores.put("gitInstalado", String.valueOf(!git.isBlank()));

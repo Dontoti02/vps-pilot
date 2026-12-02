@@ -205,4 +205,87 @@ class ProductionReadinessTest {
             java.nio.file.Files.deleteIfExists(f2);
         }
     }
+
+    @Test
+    void composerVersionParserAceptaVersion210YFormatosModernos() {
+        assertEquals(2, DependenciasStage.versionMayorComposer("Composer version 2.10.3 2026-08-27 13:34:23"));
+        assertEquals(2, DependenciasStage.versionMayorComposer("Composer 2.7.1 2024-02-09 15:26:28"));
+        assertEquals(2, DependenciasStage.versionMayorComposer("\u001B[32mComposer\u001B[39m version \u001B[33m2.10.3\u001B[39m"));
+        assertEquals(3, DependenciasStage.versionMayorComposer("Composer version 3.0.0 2027-01-01"));
+        assertEquals(1, DependenciasStage.versionMayorComposer("Composer version 1.10.22 2021-04-27"));
+        assertEquals(0, DependenciasStage.versionMayorComposer(""));
+    }
+
+    @Test
+    void dependenciasStageAceptaComposer210YAutoInstalaExtensionesFaltantes() throws Exception {
+        List<String> cmds = new ArrayList<>();
+        AtomicInteger extCheck = new AtomicInteger(0);
+        DeploymentContext ctx = contextoStub(cmd -> {
+            if (cmd.contains("node -v")) return new CommandResult(cmd, 0, "v22.22.1", "");
+            if (cmd.contains("composer --version")) return new CommandResult(cmd, 0, "Composer version 2.10.3 2026-08-27 13:34:23", "");
+            if (cmd.contains("extension_loaded")) {
+                return extCheck.getAndIncrement() == 0
+                        ? new CommandResult(cmd, 0, "intl,zip", "")
+                        : new CommandResult(cmd, 0, "", "");
+            }
+            return new CommandResult(cmd, 0, "", "");
+        }, cmds);
+        ctx.valores.put("soVersion", "26.04");
+        ctx.valores.put("phpInstalado", "true");
+        ctx.valores.put("phpVersion", "8.2");
+        ctx.valores.put("mysqlInstalado", "true");
+        ctx.valores.put("nginxInstalado", "true");
+        ctx.valores.put("supervisorInstalado", "false");
+
+        new DependenciasStage().ejecutar(ctx);
+
+        assertTrue(cmds.stream().anyMatch(c -> c.contains("apt-get install -y supervisor")),
+                "Debe instalar solo Supervisor que faltaba");
+        assertTrue(cmds.stream().anyMatch(c -> c.contains("php8.2-intl") && c.contains("php8.2-zip")),
+                "Debe auto-instalar extensiones PHP faltantes");
+        assertEquals("true", ctx.valores.get("composerVersionOk"));
+        assertEquals("", ctx.valores.get("phpExtensionesFaltantes"));
+    }
+
+    @Test
+    void reanudacionInteligentePueblaReleasePathYNoConfundeInactiveConActive() {
+        // 1. CodigoStage.yaCumplida debe poblar releasePath y releaseSha al omitirse
+        DeploymentContext ctxCodigo = contextoStub(cmd -> {
+            if (cmd.contains("readlink -f")) {
+                return new CommandResult(cmd, 0, "/var/www/bolsadeploy/demo/releases/51437834abcdef12", "");
+            }
+            return new CommandResult(cmd, 0, "", "");
+        }, null);
+        ctxCodigo.valores.remove("releasePath");
+        assertTrue(new CodigoStage().yaCumplida(ctxCodigo));
+        assertEquals("/var/www/bolsadeploy/demo/releases/51437834abcdef12", ctxCodigo.valores.get("releasePath"));
+        assertEquals("51437834abcdef12", ctxCodigo.valores.get("releaseSha"));
+
+        // 2. ServiciosStage.yaCumplida NO debe dar true si nginx o mysql está 'inactive'
+        DeploymentContext ctxServ = contextoStub(cmd -> {
+            if (cmd.contains("is-active nginx")) return new CommandResult(cmd, 3, "inactive", "");
+            if (cmd.contains("is-active mysql")) return new CommandResult(cmd, 0, "active", "");
+            return new CommandResult(cmd, 0, "SI", "");
+        }, null);
+        assertFalse(new ServiciosStage().yaCumplida(ctxServ),
+                "No debe considerar cumplida la etapa de servicios si nginx está 'inactive'");
+
+        // 3. DependenciasStage.yaCumplida solo da true si Composer>=2 y no faltan extensiones ni Supervisor
+        DeploymentContext ctxDeps = contextoStub(cmd -> new CommandResult(cmd, 0, "", ""), null);
+        ctxDeps.valores.put("phpInstalado", "true");
+        ctxDeps.valores.put("phpVersion", "8.2");
+        ctxDeps.valores.put("phpExtensionesFaltantes", "");
+        ctxDeps.valores.put("nodeInstalado", "true");
+        ctxDeps.valores.put("nodeVersion", "v22.22.1");
+        ctxDeps.valores.put("mysqlInstalado", "true");
+        ctxDeps.valores.put("nginxInstalado", "true");
+        ctxDeps.valores.put("composerInstalado", "true");
+        ctxDeps.valores.put("composerVersionOk", "true");
+        ctxDeps.valores.put("gitInstalado", "true");
+        ctxDeps.valores.put("supervisorInstalado", "false");
+        assertFalse(new DependenciasStage().yaCumplida(ctxDeps), "Debe ejecutarse cuando falta Supervisor");
+
+        ctxDeps.valores.put("supervisorInstalado", "true");
+        assertTrue(new DependenciasStage().yaCumplida(ctxDeps), "Debe omitirse cuando todo está instalado y válido");
+    }
 }

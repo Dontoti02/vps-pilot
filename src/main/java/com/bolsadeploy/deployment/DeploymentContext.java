@@ -178,6 +178,32 @@ public class DeploymentContext {
     }
 
     /**
+     * Resuelve la ruta física de la release activa: usa {@code valores.get("releasePath")}
+     * si ya se conoce o consulta {@code readlink -f <current>} en el VPS (indispensable
+     * al reanudar un despliegue donde la etapa de código ya estaba cumplida).
+     */
+    public String resolverReleasePath() throws StageException {
+        String actual = valores.get("releasePath");
+        if (actual != null && !actual.isBlank()) {
+            return actual;
+        }
+        CommandResult r = ejecutar("readlink -f " + rutaReleaseActual() + " 2>/dev/null || true", 30);
+        String ruta = r.primeraLinea().trim();
+        if (ruta.isBlank() || ".".equals(ruta)) {
+            CommandResult ult = ejecutar("ls -1dt " + rutaBase() + "/releases/* 2>/dev/null | head -1", 30);
+            ruta = ult.primeraLinea().trim();
+        }
+        if (!ruta.isBlank()) {
+            valores.put("releasePath", ruta);
+            String sha = ruta.substring(ruta.lastIndexOf('/') + 1);
+            if (!sha.isBlank()) {
+                valores.put("releaseSha", sha);
+            }
+        }
+        return ruta;
+    }
+
+    /**
      * Prefija {@code sudo -n} cuando el usuario SSH no es root. Tras la etapa
      * de diagnóstico el valor de {@code esRoot} siempre está definido; si se
      * invoca sin diagnóstico se asume necesidad de sudo (como root,

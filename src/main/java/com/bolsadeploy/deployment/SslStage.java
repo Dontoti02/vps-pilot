@@ -58,6 +58,9 @@ public class SslStage implements DeploymentStage {
                     "test -f /etc/letsencrypt/live/" + dominio + "/fullchain.pem && echo SI", 30);
             boolean cert = "SI".equals(r.primeraLinea().trim());
             ctx.valores.put("sslEstado", cert ? "OK" : ctx.valores.getOrDefault("sslEstado", ""));
+            if (cert) {
+                ctx.institucion.setHttpsActivado(true);
+            }
             return cert;
         } catch (StageException e) {
             return false;
@@ -152,6 +155,7 @@ public class SslStage implements DeploymentStage {
 
         ctx.valores.put("sslEstado", "OK");
         ctx.valores.put("sslCertificado", rutaCert);
+        ctx.institucion.setHttpsActivado(true);
         ctx.ok("HTTPS activo y verificado (HTTP 200 sobre TLS) para " + dominio);
     }
 

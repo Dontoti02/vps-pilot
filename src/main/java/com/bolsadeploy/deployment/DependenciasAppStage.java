@@ -33,14 +33,21 @@ public class DependenciasAppStage implements DeploymentStage {
     @Override
     public boolean yaCumplida(DeploymentContext ctx) {
         try {
-            String release = ctx.valores.get("releasePath");
+            String release = ctx.resolverReleasePath();
             if (release == null || release.isBlank()) {
                 return false;
             }
+            // Verificar únicamente los artefactos que este repositorio realmente requiere
             CommandResult r = ctx.ejecutar(
-                    "test -f " + release + "/vendor/autoload.php"
-                            + " && test -f " + release + "/public/build/manifest.json"
-                            + " && test -d " + release + "/node_modules && echo SI", 30);
+                    "{ ! test -f " + release + "/composer.json || test -f " + release + "/vendor/autoload.php; }"
+                            + " && { ! test -f " + release + "/package.json || test -d " + release + "/node_modules; }"
+                            + " && { ! test -f " + release + "/artisan || ! ls " + release + "/vite.config.* >/dev/null 2>&1"
+                            + " || test -s " + release + "/public/build/manifest.json; }"
+                            + " && { ! test -f " + release + "/package.json || ! grep -qE '\"build\"\\s*:' " + release + "/package.json 2>/dev/null"
+                            + " || test -f " + release + "/artisan || test -f " + release + "/public/index.php"
+                            + " || test -f " + release + "/dist/index.html || test -f " + release + "/build/index.html"
+                            + " || test -f " + release + "/out/index.html || test -s " + release + "/public/build/manifest.json; }"
+                            + " && echo SI", 30);
             return "SI".equals(r.primeraLinea().trim());
         } catch (StageException e) {
             return false;
@@ -49,7 +56,7 @@ public class DependenciasAppStage implements DeploymentStage {
 
     @Override
     public void ejecutar(DeploymentContext ctx) throws StageException {
-        String release = ctx.valores.get("releasePath");
+        String release = ctx.resolverReleasePath();
         if (release == null || release.isBlank()) {
             throw new StageException(StageException.Tipo.FATAL,
                     "No se conoce la ruta de la release.");

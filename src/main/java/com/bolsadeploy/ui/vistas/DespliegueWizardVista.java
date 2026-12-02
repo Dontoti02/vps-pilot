@@ -67,6 +67,8 @@ public class DespliegueWizardVista implements Vista {
     // Paso 5: Consola de ejecución
     private ConsolaOperaciones consola;
     private Button btnIniciarDespliegue;
+    private Button btnDetectarFaltante;
+    private Label lblBannerReanudacion;
 
     // Controles de navegación del Wizard
     private Button btnAnterior;
@@ -178,6 +180,12 @@ public class DespliegueWizardVista implements Vista {
                         servicios.app().credenciales.obtener(inst.credencialDbId()).ifPresent(p -> {
                             if (!p.isBlank()) txtDbPassword.setText(p);
                         });
+                        servicios.app().credenciales.obtener(inst.credencialAdminEmailId()).ifPresent(e -> {
+                            if (!e.isBlank()) txtAdminEmail.setText(e);
+                        });
+                        servicios.app().credenciales.obtener(inst.credencialAdminPassId()).ifPresent(p -> {
+                            if (!p.isBlank()) txtAdminPassword.setText(p);
+                        });
                     } catch (Exception ignored) {
                     }
                     txtRepoGit.setText(inst.repositorioEfectivo(servicios.app().ajustes));
@@ -187,6 +195,7 @@ public class DespliegueWizardVista implements Vista {
                         txtDirectorioBase.setText(inst.getRutaInstalacion() != null && !inst.getRutaInstalacion().isBlank()
                                 ? inst.getRutaInstalacion() : defRuta);
                     }
+                    actualizarEstadoReanudacion(inst);
                 } catch (Exception e) {
                     lblVpsAsociado.setText("Advertencia: " + e.getMessage());
                 }
@@ -338,6 +347,13 @@ public class DespliegueWizardVista implements Vista {
         Label lbl = new Label("Paso 5: Ejecución y Monitoreo en Tiempo Real");
         lbl.setStyle("-fx-font-size: 15px; -fx-font-weight: bold;");
 
+        lblBannerReanudacion = new Label();
+        lblBannerReanudacion.setWrapText(true);
+        lblBannerReanudacion.setVisible(false);
+        lblBannerReanudacion.setManaged(false);
+        lblBannerReanudacion.setStyle("-fx-background-color: rgba(79,70,229,0.16); -fx-border-color: #6366f1; "
+                + "-fx-border-radius: 6; -fx-background-radius: 6; -fx-padding: 10; -fx-text-fill: #e0e7ff; -fx-font-size: 12px;");
+
         consola = new ConsolaOperaciones();
 
         btnIniciarDespliegue = new Button("🚀 Iniciar Despliegue de Producción");
@@ -345,8 +361,90 @@ public class DespliegueWizardVista implements Vista {
         btnIniciarDespliegue.setStyle("-fx-font-size: 14px; -fx-padding: 8px 18px;");
         btnIniciarDespliegue.setOnAction(ev -> iniciarDespliegue());
 
-        box.getChildren().addAll(lbl, btnIniciarDespliegue, consola);
+        btnDetectarFaltante = new Button("🔍 Detectar Qué Falta en el VPS");
+        btnDetectarFaltante.setTooltip(new Tooltip("Comprueba en el servidor qué etapas ya están listas y desde dónde continuará el despliegue"));
+        btnDetectarFaltante.setOnAction(ev -> detectarFaltanteEnVps());
+
+        HBox barraAccionesEjec = new HBox(10, btnIniciarDespliegue, btnDetectarFaltante);
+        barraAccionesEjec.setAlignment(Pos.CENTER_LEFT);
+
+        box.getChildren().addAll(lbl, lblBannerReanudacion, barraAccionesEjec, consola);
         return box;
+    }
+
+    private void actualizarEstadoReanudacion(Institution inst) {
+        if (lblBannerReanudacion == null || btnIniciarDespliegue == null) return;
+        boolean tieneProgreso = inst != null && (
+                (inst.getCheckpoint() != null && !inst.getCheckpoint().isBlank())
+                        || inst.getEstado() == InstitutionStatus.ERROR
+                        || inst.getEstado() == InstitutionStatus.INSTALADA
+        );
+        if (tieneProgreso) {
+            String cp = (inst.getCheckpoint() != null && !inst.getCheckpoint().isBlank())
+                    ? "Última etapa completada: '" + inst.getCheckpoint() + "'."
+                    : "Estado actual: " + inst.getEstado().name() + ".";
+            lblBannerReanudacion.setText("♻ Modo Reanudación Inteligente activo — " + cp
+                    + " Al continuar, VPSPilot detectará en el VPS qué ya está listo y ejecutará únicamente lo que falte (sin borrar ni sobrescribir datos).");
+            lblBannerReanudacion.setVisible(true);
+            lblBannerReanudacion.setManaged(true);
+            btnIniciarDespliegue.setText("▶ Reanudar / Completar Despliegue");
+        } else {
+            lblBannerReanudacion.setVisible(false);
+            lblBannerReanudacion.setManaged(false);
+            btnIniciarDespliegue.setText("🚀 Iniciar Despliegue de Producción");
+        }
+    }
+
+    private void detectarFaltanteEnVps() {
+        Institution inst = cbInstitucion.getValue();
+        if (inst == null) return;
+
+        if (txtDominio != null && !txtDominio.getText().isBlank()) {
+            inst.setDominio(txtDominio.getText().trim().toLowerCase());
+        }
+        if (txtDbNombre != null && !txtDbNombre.getText().isBlank()) {
+            inst.setNombreBaseDatos(txtDbNombre.getText().trim());
+        }
+        if (txtDirectorioBase != null && !txtDirectorioBase.getText().isBlank()) {
+            inst.setRutaInstalacion(txtDirectorioBase.getText().trim().replaceAll("/+$", ""));
+        }
+
+        btnDetectarFaltante.setDisable(true);
+        btnIniciarDespliegue.setDisable(true);
+        consola.limpiar();
+        consola.log("[i] Inspeccionando estado real en el VPS para detectar qué etapas ya están completas y cuáles faltan…");
+
+        new Thread(() -> {
+            try {
+                List<DeploymentService.EstadoEtapa> estados = servicios.despliegues().inspeccionarProgreso(
+                        inst,
+                        chkHttps != null && chkHttps.isSelected(),
+                        chkRedis != null && chkRedis.isSelected(),
+                        chkConfigurarDb == null || chkConfigurarDb.isSelected(),
+                        servicios.prompt());
+                Platform.runLater(() -> {
+                    btnDetectarFaltante.setDisable(false);
+                    btnIniciarDespliegue.setDisable(false);
+                    int listas = 0;
+                    for (DeploymentService.EstadoEtapa e : estados) {
+                        if (e.cumplida()) listas++;
+                        String marca = e.cumplida() ? "[✓ LISTO]" : "[○ FALTA]";
+                        consola.log("  " + marca + " " + e.nombre() + " — " + e.detalle());
+                    }
+                    int pct = estados.isEmpty() ? 0 : (listas * 100 / estados.size());
+                    consola.progreso(pct, "Inspección completada: " + listas + "/" + estados.size() + " etapas listas");
+                    consola.log("[OK] Resumen: " + listas + " de " + estados.size()
+                            + " etapas ya listas. Pulsa '" + btnIniciarDespliegue.getText()
+                            + "' para continuar exactamente desde lo que falta.");
+                });
+            } catch (Exception e) {
+                Platform.runLater(() -> {
+                    btnDetectarFaltante.setDisable(false);
+                    btnIniciarDespliegue.setDisable(false);
+                    consola.log("[XX] No se pudo inspeccionar el VPS: " + e.getMessage());
+                });
+            }
+        }, "deploy-inspect").start();
     }
 
     private void ejecutarDiagnosticoPrevio() {
@@ -398,6 +496,12 @@ public class DespliegueWizardVista implements Vista {
         if (txtRamaGit != null && !txtRamaGit.getText().isBlank()) {
             inst.setRama(txtRamaGit.getText().trim());
         }
+        if (txtDbNombre != null && !txtDbNombre.getText().isBlank()) {
+            inst.setNombreBaseDatos(txtDbNombre.getText().trim());
+        }
+        if (txtDbUsuario != null && !txtDbUsuario.getText().isBlank()) {
+            inst.setUsuarioBaseDatos(txtDbUsuario.getText().trim());
+        }
         try {
             servicios.app().instituciones.actualizar(inst);
         } catch (Exception e) {
@@ -405,6 +509,7 @@ public class DespliegueWizardVista implements Vista {
         }
 
         btnIniciarDespliegue.setDisable(true);
+        if (btnDetectarFaltante != null) btnDetectarFaltante.setDisable(true);
         btnAnterior.setDisable(true);
         consola.limpiar();
 
@@ -435,7 +540,9 @@ public class DespliegueWizardVista implements Vista {
 
                 Platform.runLater(() -> {
                     btnIniciarDespliegue.setDisable(false);
+                    if (btnDetectarFaltante != null) btnDetectarFaltante.setDisable(false);
                     btnAnterior.setDisable(false);
+                    actualizarEstadoReanudacion(inst);
                     Runnable abrirPdf = () -> {
                         VpsServer vpsInst = null;
                         try {
@@ -453,7 +560,9 @@ public class DespliegueWizardVista implements Vista {
             } catch (Exception e) {
                 Platform.runLater(() -> {
                     btnIniciarDespliegue.setDisable(false);
+                    if (btnDetectarFaltante != null) btnDetectarFaltante.setDisable(false);
                     btnAnterior.setDisable(false);
+                    actualizarEstadoReanudacion(inst);
                     UiHelper.alertaError("Fallo en el Despliegue", e.getMessage());
                 });
             }
@@ -482,7 +591,8 @@ public class DespliegueWizardVista implements Vista {
                 return;
             }
         } else if (pasoActual == 3) {
-            if (txtDbNombre.getText().isBlank() || txtAdminEmail.getText().isBlank() || txtAdminPassword.getText().isBlank()) {
+            boolean reqDb = chkConfigurarDb == null || chkConfigurarDb.isSelected();
+            if ((reqDb && txtDbNombre.getText().isBlank()) || txtAdminEmail.getText().isBlank() || txtAdminPassword.getText().isBlank()) {
                 UiHelper.alertaAdvertencia("Datos Incompletos", null, "Completa el nombre de base de datos y credenciales del admin.");
                 return;
             }

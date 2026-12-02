@@ -136,7 +136,8 @@ public class DeploymentService {
             ssh = app.conectar(servidor, prompt);
             listener.onLog("[OK] Conexión SSH establecida (huella " + ssh.fingerprintServidor() + ")");
 
-            ctx = app.contexto(servidor, inst, ssh, listener);
+            DeploymentListener colector = conectar(listener, resultados);
+            ctx = app.contexto(servidor, inst, ssh, colector);
             ctx.repoGitObjetivo = s.repoGit() != null ? s.repoGit().trim() : "";
             ctx.ramaObjetivo = s.rama() != null ? s.rama().trim() : "";
             ctx.configurarBaseDatos = s.configurarDb();
@@ -181,7 +182,6 @@ public class DeploymentService {
                 }
             });
 
-            DeploymentListener colector = conectar(listener, resultados);
             boolean ok = new DeploymentRunner(etapas()).ejecutar(ctx);
             reporte.setExitoso(ok);
 
@@ -245,6 +245,104 @@ public class DeploymentService {
             app.auditoria.cerrar(opId, OperationState.FALLIDA, e.getMessage());
             throw new StageException(StageException.Tipo.FATAL,
                     "Error inesperado durante la instalación: " + e.getMessage(), e);
+        } finally {
+            if (ssh != null) {
+                try {
+                    ssh.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    /** Estado en vivo de una etapa al inspeccionar un despliegue parcial o existente en el VPS. */
+    public record EstadoEtapa(String id, String nombre, boolean cumplida, String detalle) {
+    }
+
+    /**
+     * Inspecciona en modo solo lectura qué etapas ya están listas en el VPS y cuáles faltan,
+     * para que el usuario sepa exactamente desde dónde continuará el despliegue.
+     */
+    public List<EstadoEtapa> inspeccionarProgreso(Institution inst,
+                                                  boolean https,
+                                                  boolean redis,
+                                                  boolean configurarDb,
+                                                  com.bolsadeploy.infrastructure.ssh.HostKeyPrompt prompt)
+            throws StageException {
+        if (inst == null) {
+            throw new StageException(StageException.Tipo.REQUIERE_USUARIO, "Seleccione una institución.");
+        }
+        List<EstadoEtapa> lista = new ArrayList<>();
+        SshConnection ssh = null;
+        try {
+            VpsServer servidor = app.vpsDe(inst);
+            ssh = app.conectar(servidor, prompt);
+            DeploymentContext ctx = app.contexto(servidor, inst, ssh, new DeploymentListener() {});
+            ctx.instalarHttps = https;
+            ctx.instalarRedis = redis;
+            ctx.configurarBaseDatos = configurarDb;
+
+            // Ejecutar solo el diagnóstico de lectura para poblar versiones y estado real
+            new DiagnosticoStage().ejecutar(ctx);
+            lista.add(new EstadoEtapa("diagnostico", "Diagnóstico del servidor", true,
+                    "Ubuntu " + ctx.valores.getOrDefault("soVersion", "?")
+                            + " | PHP " + ctx.valores.getOrDefault("phpVersion", "no")
+                            + " | Node " + ctx.valores.getOrDefault("nodeVersion", "no")));
+
+            for (DeploymentStage etapa : etapas()) {
+                if ("diagnostico".equals(etapa.id())) {
+                    continue;
+                }
+                String omitida = etapa.motivoOmitida(ctx);
+                if (omitida != null && !omitida.isBlank()) {
+                    lista.add(new EstadoEtapa(etapa.id(), etapa.nombre(), true, "Omitida (" + omitida + ")"));
+                    continue;
+                }
+                if ("base-datos".equals(etapa.id())) {
+                    boolean bdLista = etapa.yaCumplida(ctx);
+                    String det = bdLista ? "No requiere MySQL o ya lista" : "Se verificará/creará al continuar";
+                    if (!bdLista && inst.getNombreBaseDatos() != null && !inst.getNombreBaseDatos().isBlank()) {
+                        var r = ctx.ejecutar(ctx.sudo("mysql -N -B -e \"SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='"
+                                + inst.getNombreBaseDatos().replace("'", "") + "'\" 2>/dev/null || echo 0"), 20);
+                        if ("1".equals(r.primeraLinea().trim())) {
+                            bdLista = true;
+                            det = "Base '" + inst.getNombreBaseDatos() + "' ya existe (se reutilizará)";
+                        } else {
+                            det = "Falta crear base '" + inst.getNombreBaseDatos() + "'";
+                        }
+                    }
+                    lista.add(new EstadoEtapa(etapa.id(), etapa.nombre(), bdLista, det));
+                    continue;
+                }
+                boolean listaOk = etapa.yaCumplida(ctx);
+                String det;
+                if (listaOk) {
+                    det = "Ya lista en el VPS (se omitirá automáticamente)";
+                } else if ("dependencias".equals(etapa.id())) {
+                    List<String> faltan = new ArrayList<>();
+                    if (!"true".equals(ctx.valores.get("phpInstalado"))) faltan.add("PHP");
+                    if (!ctx.valores.getOrDefault("phpExtensionesFaltantes", "").isBlank())
+                        faltan.add("ext PHP: " + ctx.valores.get("phpExtensionesFaltantes"));
+                    if (!"true".equals(ctx.valores.get("mysqlInstalado"))) faltan.add("MySQL");
+                    if (!"true".equals(ctx.valores.get("nginxInstalado"))) faltan.add("Nginx");
+                    if (!"true".equals(ctx.valores.get("nodeInstalado"))) faltan.add("Node 22");
+                    if (!"true".equals(ctx.valores.get("composerVersionOk"))) faltan.add("Composer 2");
+                    if (!"true".equals(ctx.valores.get("supervisorInstalado"))) faltan.add("Supervisor");
+                    det = faltan.isEmpty() ? "Falta completar dependencias" : "Falta instalar: " + String.join(", ", faltan);
+                } else if ("migracion".equals(etapa.id()) || "validacion".equals(etapa.id())) {
+                    det = "Pendiente de ejecutar/verificar al completar";
+                } else {
+                    det = "Pendiente (se ejecutará automáticamente)";
+                }
+                lista.add(new EstadoEtapa(etapa.id(), etapa.nombre(), listaOk, det));
+            }
+            return lista;
+        } catch (SshException e) {
+            throw new StageException(StageException.Tipo.TRANSITORIO, e.getMessage(), e);
+        } catch (StageException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new StageException(StageException.Tipo.FATAL, e.getMessage(), e);
         } finally {
             if (ssh != null) {
                 try {

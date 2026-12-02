@@ -41,9 +41,11 @@ public class LaravelEnvStage implements DeploymentStage {
     @Override
     public boolean yaCumplida(DeploymentContext ctx) {
         try {
+            String sharedEnv = ctx.rutaShared() + "/.env";
+            String release = ctx.resolverReleasePath();
             CommandResult r = ctx.ejecutar(
-                    "test -f " + ctx.rutaShared() + "/.env"
-                            + " && grep -q '^APP_KEY=base64:' " + ctx.rutaShared() + "/.env"
+                    "test -s " + sharedEnv
+                            + " && { ! test -f " + release + "/artisan || grep -q '^APP_KEY=base64:' " + sharedEnv + "; }"
                             + " && echo SI", 30);
             return "SI".equals(r.primeraLinea().trim());
         } catch (StageException e) {
@@ -55,9 +57,10 @@ public class LaravelEnvStage implements DeploymentStage {
     public void ejecutar(DeploymentContext ctx) throws StageException {
         String sharedEnv = ctx.rutaShared() + "/.env";
         Institution inst = ctx.institucion;
+        String release = ctx.resolverReleasePath();
 
-        // ------------------------------------------ ¿Ya existe un .env válido?
-        CommandResult existe = ctx.ejecutar("test -f " + sharedEnv + " && echo SI", 30);
+        // ------------------------------------------ ¿Ya existe un .env no vacío?
+        CommandResult existe = ctx.ejecutar("test -s " + sharedEnv + " && echo SI", 30);
         boolean existia = "SI".equals(existe.primeraLinea().trim());
 
         if (existia) {
@@ -65,7 +68,6 @@ public class LaravelEnvStage implements DeploymentStage {
             ctx.valores.put("envCreado", "false");
         } else {
             // --------------------------------------------------- Generarlo
-            String release = ctx.valores.get("releasePath");
             if (release == null || release.isBlank()) {
                 throw new StageException(StageException.Tipo.FATAL,
                         "No se conoce la ruta de la release.");
@@ -172,7 +174,6 @@ public class LaravelEnvStage implements DeploymentStage {
         }
 
         // ------------------------------------------------------- APP_KEY
-        String release = ctx.valores.get("releasePath");
         CommandResult tieneArtisan = ctx.ejecutar("test -f " + release + "/artisan && echo SI", 30);
         if ("SI".equals(tieneArtisan.primeraLinea().trim())) {
             CommandResult tieneClave = ctx.ejecutar(
@@ -180,12 +181,27 @@ public class LaravelEnvStage implements DeploymentStage {
             boolean conClave = "SI".equals(tieneClave.primeraLinea().trim());
             if (!conClave && !ctx.esActualizacion) {
                 ctx.log("  Generando APP_KEY de Laravel…");
-                CommandResult gen = ctx.ejecutar(
-                        "cd " + release + " && sudo -u www-data php artisan key:generate --force", 120);
-                if (gen.exito()) {
-                    ctx.ok("APP_KEY generada y verificada");
+                CommandResult tieneVendor = ctx.ejecutar("test -f " + release + "/vendor/autoload.php && echo SI", 15);
+                if ("SI".equals(tieneVendor.primeraLinea().trim())) {
+                    CommandResult gen = ctx.ejecutar(
+                            "cd " + release + " && sudo -u www-data php artisan key:generate --force", 120);
+                    if (gen.exito()) {
+                        ctx.ok("APP_KEY generada y verificada");
+                    } else {
+                        ctx.log("  [!] Aviso: php artisan key:generate no terminó con éxito: " + limpiar(gen.salida()));
+                    }
                 } else {
-                    ctx.log("  [!] Aviso: php artisan key:generate no terminó con éxito: " + limpiar(gen.salida()));
+                    // Antes de composer install: generar clave AES-256-CBC estándar de Laravel (32 bytes en base64)
+                    byte[] rawKey = new byte[32];
+                    new java.security.SecureRandom().nextBytes(rawKey);
+                    String appKey = "base64:" + java.util.Base64.getEncoder().encodeToString(rawKey);
+                    ctx.ejecutar(
+                            "if grep -q '^APP_KEY=' " + sharedEnv + "; then "
+                                    + ctx.sudo("sed -i 's|^APP_KEY=.*|APP_KEY=" + appKey + "|' " + sharedEnv)
+                                    + "; else "
+                                    + ctx.sudo("sh -c 'printf \"\\nAPP_KEY=" + appKey + "\\n\" >> " + sharedEnv + "'")
+                                    + "; fi", 30);
+                    ctx.ok("APP_KEY (AES-256) generada y guardada en shared/.env");
                 }
             } else {
                 ctx.log("  APP_KEY conservada o no requerida.");

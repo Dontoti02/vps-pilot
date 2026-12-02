@@ -44,13 +44,43 @@ public class BaseDatosStage implements DeploymentStage {
 
     @Override
     public boolean yaCumplida(DeploymentContext ctx) {
-        return false; // siempre se revisa: es barato y garantiza el estado
+        if (!ctx.configurarBaseDatos) {
+            return true;
+        }
+        String motor = ctx.institucion.getTipoBaseDatos();
+        if ("NINGUNA".equalsIgnoreCase(motor)) {
+            return true;
+        }
+        if ("SQLITE".equalsIgnoreCase(motor)) {
+            try {
+                CommandResult r = ctx.ejecutar("test -f " + ctx.rutaShared() + "/database.sqlite && echo SI", 15);
+                return "SI".equals(r.primeraLinea().trim());
+            } catch (StageException e) {
+                return false;
+            }
+        }
+        // En MySQL/PostgreSQL comprobamos en ejecutar() de forma idempotente (tarda < 1s y
+        // además garantiza que el usuario/esquema/admin faltantes se completen si quedó a medias).
+        return false;
     }
 
     @Override
     public void ejecutar(DeploymentContext ctx) throws StageException {
         if (!ctx.configurarBaseDatos) {
             ctx.log("  [i] Configuración de base de datos omitida (desactivada para este proyecto).");
+            return;
+        }
+
+        String motor = ctx.institucion.getTipoBaseDatos();
+        if ("NINGUNA".equalsIgnoreCase(motor)) {
+            ctx.log("  [i] Motor de base de datos NINGUNA; etapa omitida.");
+            return;
+        }
+        if ("SQLITE".equalsIgnoreCase(motor)) {
+            ctx.ejecutar("mkdir -p " + ctx.rutaShared() + " && touch " + ctx.rutaShared() + "/database.sqlite", 30);
+            ctx.ejecutar(ctx.sudo("chown www-data:www-data " + ctx.rutaShared() + "/database.sqlite") + " && "
+                    + ctx.sudo("chmod 664 " + ctx.rutaShared() + "/database.sqlite"), 30);
+            ctx.ok("Base de datos SQLite lista en " + ctx.rutaShared() + "/database.sqlite");
             return;
         }
 
@@ -69,8 +99,19 @@ public class BaseDatosStage implements DeploymentStage {
         } catch (IllegalArgumentException e) {
             throw new StageException(StageException.Tipo.REQUIERE_USUARIO, e.getMessage());
         }
+        // Si no llegó contraseña en el contexto, intentar recuperarla de shared/.env antes de inventar una
         if (password == null || password.isBlank()) {
-            password = "pwd" + Math.abs((db + usuario).hashCode()) + "!";
+            CommandResult envPass = ctx.ejecutar(
+                    "grep -E '^DB_PASSWORD=' " + ctx.rutaShared() + "/.env 2>/dev/null | head -1 | cut -d '=' -f2- | tr -d '\"' | tr -d \"'\"", 15);
+            String detectada = envPass.primeraLinea().trim();
+            if (!detectada.isBlank()) {
+                password = detectada;
+                ctx.dbPassword = detectada;
+                ctx.log("  [i] Contraseña de BD recuperada automáticamente desde shared/.env.");
+            } else {
+                password = "pwd" + Math.abs((db + usuario).hashCode()) + "!";
+                ctx.dbPassword = password;
+            }
         }
 
         String cnfRemoto = "/tmp/vpspilot-" + ctx.institucion.getSlug() + ".my.cnf";

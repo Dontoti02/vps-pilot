@@ -41,9 +41,20 @@ public class CodigoStage implements DeploymentStage {
     @Override
     public boolean yaCumplida(DeploymentContext ctx) {
         try {
+            String current = ctx.rutaReleaseActual();
             CommandResult r = ctx.ejecutar(
-                    "test -e " + ctx.rutaReleaseActual() + " && echo SI", 30);
-            return "SI".equals(r.primeraLinea().trim());
+                    "TARGET=$(readlink -f " + current + " 2>/dev/null || true); "
+                            + "if [ -n \"$TARGET\" ] && [ -d \"$TARGET\" ] && [ -n \"$(ls -A \"$TARGET\" 2>/dev/null)\" ] "
+                            + "&& [ -L \"$TARGET/.env\" ]; then echo \"$TARGET\"; fi", 30);
+            String target = r.primeraLinea().trim();
+            if (!target.isBlank() && target.startsWith("/")) {
+                // Poblar releasePath y releaseSha para que las etapas 6, 7 y 8 continúen sin errores
+                ctx.valores.put("releasePath", target);
+                String sha = target.substring(target.lastIndexOf('/') + 1);
+                ctx.valores.put("releaseSha", sha);
+                return true;
+            }
+            return false;
         } catch (StageException e) {
             return false;
         }

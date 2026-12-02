@@ -41,7 +41,7 @@ public class MigracionStage implements DeploymentStage {
 
     @Override
     public void ejecutar(DeploymentContext ctx) throws StageException {
-        String release = ctx.valores.get("releasePath");
+        String release = ctx.resolverReleasePath();
         String shared = ctx.rutaShared();
         if (release == null || release.isBlank()) {
             throw new StageException(StageException.Tipo.FATAL, "No se conoce la ruta de la release.");
@@ -53,6 +53,14 @@ public class MigracionStage implements DeploymentStage {
         // -------------------------------------- Comandos Artisan (si aplica)
         CommandResult tieneArtisan = ctx.ejecutar("test -f " + release + "/artisan && echo SI", 30);
         if ("SI".equals(tieneArtisan.primeraLinea().trim())) {
+            // Asegurar APP_KEY válida si aún faltara tras composer install
+            CommandResult faltaKey = ctx.ejecutar(
+                    "test -f " + shared + "/.env && ! grep -q '^APP_KEY=base64:' " + shared + "/.env 2>/dev/null && echo SI", 15);
+            if ("SI".equals(faltaKey.primeraLinea().trim())) {
+                ctx.ejecutar("grep -q '^APP_KEY=' " + shared + "/.env 2>/dev/null || echo 'APP_KEY=' >> " + shared + "/.env", 15);
+                ctx.ejecutar("cd " + release + " && sudo -u www-data php artisan key:generate --force >/dev/null 2>&1 || true", 60);
+            }
+
             // Limpiar caché de config previa para leer siempre el shared/.env vigente
             ctx.ejecutar("cd " + release + " && sudo -u www-data php artisan config:clear >/dev/null 2>&1 || true", 60);
 
